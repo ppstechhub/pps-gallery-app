@@ -33,6 +33,58 @@ import com.auragallery.app.data.model.SortOrder
 import com.auragallery.app.ui.state.GalleryViewModel
 import java.text.SimpleDateFormat
 import java.util.*
+import android.graphics.Bitmap
+import android.os.Build
+import android.util.LruCache
+import android.util.Size
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private val videoThumbCache = object : LruCache<Long, Bitmap>(128) {}
+
+@Composable
+private fun VideoThumbnail(item: MediaItem, context: android.content.Context) {
+    val cached = remember(item.id) { videoThumbCache.get(item.id) }
+    val bitmap by produceState<Bitmap?>(initialValue = cached, key1 = item.id) {
+        if (value != null) return@produceState
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(item.uri, Size(480, 480), null)
+                } else {
+                    null
+                }
+                if (bmp != null) {
+                    videoThumbCache.put(item.id, bmp)
+                }
+                bmp
+            }.getOrNull()
+        }
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = item.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    } else {
+        AsyncImage(
+            model = ImageRequest.Builder(context)
+                .data(item.uri)
+                .decoderFactory(VideoFrameDecoder.Factory())
+                .size(360)
+                .crossfade(true)
+                .build(),
+            contentDescription = item.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -242,17 +294,20 @@ fun PhotosScreen(
                                         onLongClick = { vm.toggleSelection(item.id) }
                                     )
                             ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(item.uri)
-                                        .decoderFactory(VideoFrameDecoder.Factory())
-                                        .size(360)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = item.displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
+                                if (item.isVideo) {
+                                    VideoThumbnail(item = item, context = context)
+                                } else {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(item.uri)
+                                            .size(480)
+                                            .crossfade(true)
+                                            .build(),
+                                        contentDescription = item.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
                                 if (item.isVideo) {
                                     Text(
                                         text = formatDuration(item.durationMs),
