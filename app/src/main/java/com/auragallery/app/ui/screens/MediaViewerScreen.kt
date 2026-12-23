@@ -39,6 +39,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -50,7 +51,7 @@ import java.util.Locale
 
 private data class AudioTrackOption(
     val label: String,
-    val group: androidx.media3.common.Tracks.Group,
+    val group: Tracks.Group,
     val trackIndex: Int
 )
 
@@ -495,4 +496,233 @@ private fun VideoCenterTransport(
             onClick = {
                 val maxPos = if (player.duration > 0L) player.duration else player.currentPosition + 10_000L
                 val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
-                player.seekTo(target
+                player.seekTo(target)
+                onInteract()
+            },
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = Color.Black.copy(alpha = 0.65f),
+                contentColor = Color.White
+            ),
+            modifier = Modifier.size(56.dp)
+        ) {
+            Icon(Icons.Default.Forward10, contentDescription = "Forward 10 seconds", modifier = Modifier.size(30.dp))
+        }
+    }
+}
+
+@Composable
+private fun VideoSlimProgressBar(
+    player: ExoPlayer,
+    onInteract: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var positionMs by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
+    var durationMs by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubMs by remember { mutableLongStateOf(0L) }
+    var speed by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
+    var isMuted by remember(player) { mutableStateOf(player.volume == 0f) }
+
+    LaunchedEffect(player, isScrubbing) {
+        while (true) {
+            if (!isScrubbing) {
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+            }
+            if (player.duration > 0L) durationMs = player.duration
+            delay(250L)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.70f))
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().height(28.dp)
+        ) {
+            Text(
+                text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall
+            )
+            Slider(
+                value = if (durationMs > 0L) {
+                    ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f,
+                onValueChange = { frac ->
+                    isScrubbing = true
+                    scrubMs = (frac * durationMs).toLong()
+                    onInteract()
+                },
+                onValueChangeFinished = {
+                    player.seekTo(scrubMs)
+                    positionMs = scrubMs
+                    isScrubbing = false
+                    onInteract()
+                },
+                colors = SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = Color.White,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.30f)
+                ),
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+            )
+            Text(
+                text = formatPlayerTime(durationMs),
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            TextButton(
+                onClick = {
+                    speed = when (speed) {
+                        1f -> 1.25f
+                        1.25f -> 1.5f
+                        1.5f -> 2f
+                        else -> 1f
+                    }
+                    player.setPlaybackSpeed(speed)
+                    onInteract()
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+            ) {
+                Text("${speed}x", color = Color.White, style = MaterialTheme.typography.labelMedium)
+            }
+
+            IconButton(
+                onClick = {
+                    isMuted = !isMuted
+                    player.volume = if (isMuted) 0f else 1f
+                    onInteract()
+                },
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = if (isMuted) "Unmute" else "Mute",
+                    tint = Color.White
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoTracksActions(
+    player: ExoPlayer,
+    onOpenAudioTracks: () -> Unit,
+    onInteract: () -> Unit
+) {
+    var captionsEnabled by remember(player) {
+        mutableStateOf(!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+    }
+
+    IconButton(onClick = {
+        val nextEnabled = !captionsEnabled
+        captionsEnabled = nextEnabled
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !nextEnabled)
+            .build()
+        onInteract()
+    }) {
+        Icon(
+            imageVector = if (captionsEnabled) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionOff,
+            contentDescription = if (captionsEnabled) "Captions On" else "Captions Off",
+            tint = if (captionsEnabled) MaterialTheme.colorScheme.primary else Color.White
+        )
+    }
+
+    IconButton(onClick = onOpenAudioTracks) {
+        Icon(
+            imageVector = Icons.Default.Audiotrack,
+            contentDescription = "Audio Tracks",
+            tint = Color.White
+        )
+    }
+}
+
+@Composable
+private fun AudioTrackPickerDialog(
+    player: ExoPlayer,
+    onDismiss: () -> Unit
+) {
+    val audioOptions = remember(player) {
+        val list = mutableListOf<AudioTrackOption>()
+        player.currentTracks.groups.forEach { group ->
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    val lang = fmt.language ?: "und"
+                    val label = fmt.label ?: Locale.forLanguageTag(lang).displayLanguage.ifBlank { lang }
+                    val ch = if (fmt.channelCount > 0) " (${fmt.channelCount}ch)" else ""
+                    list.add(AudioTrackOption("$label$ch", group, i))
+                }
+            }
+        }
+        list
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Audio Track") },
+        text = {
+            if (audioOptions.isEmpty()) {
+                Text("Default audio track")
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    audioOptions.forEach { opt ->
+                        val selected = opt.group.isTrackSelected(opt.trackIndex)
+                        TextButton(
+                            onClick = {
+                                player.trackSelectionParameters = player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setOverrideForType(
+                                        TrackSelectionOverride(opt.group.mediaTrackGroup, listOf(opt.trackIndex))
+                                    )
+                                    .build()
+                                onDismiss()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(opt.label)
+                                if (selected) {
+                                    Icon(Icons.Default.Check, contentDescription = null)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+private fun formatPlayerTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(Locale.US, "%02d:%02d", m, s)
+    }
+}
