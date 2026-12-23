@@ -1,5 +1,7 @@
 package com.auragallery.app.ui.screens
 
+import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -22,7 +24,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem as ExoMediaItem
@@ -31,6 +35,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auragallery.app.data.model.MediaItem
 import com.auragallery.app.ui.state.GalleryViewModel
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,21 +46,58 @@ fun MediaViewerScreen(
     onBack: () -> Unit,
     onDelete: (MediaItem) -> Unit
 ) {
-    val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))) { items.size }
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+    ) { items.size }
     val favs by vm.favoriteIds.collectAsState()
     val context = LocalContext.current
+
+    val activity = context as? Activity
+    var isLandscapeView by remember { mutableStateOf(false) }
+
+    fun setViewerLandscape(landscape: Boolean) {
+        isLandscapeView = landscape
+        activity?.requestedOrientation = if (landscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
     var showChrome by remember { mutableStateOf(true) }
     var showDetails by remember { mutableStateOf(false) }
+    var chromeTick by remember { mutableIntStateOf(0) }
     val rotations = remember { mutableStateMapOf<Long, Float>() }
     val scales = remember { mutableStateMapOf<Long, Float>() }
 
+    val handleBack: () -> Unit = {
+        if (isLandscapeView) {
+            setViewerLandscape(false)
+        } else {
+            onBack()
+        }
+    }
+
     BackHandler {
-        if (showDetails) showDetails = false else onBack()
+        if (showDetails) showDetails = false else handleBack()
     }
 
     val current = items.getOrNull(pagerState.currentPage) ?: return
     val currentRotation = rotations[current.id] ?: 0f
     val currentScale = scales[current.id] ?: 1f
+
+    LaunchedEffect(current.id, current.isVideo, showChrome, chromeTick) {
+        if (current.isVideo && showChrome && !showDetails) {
+            delay(3_000L)
+            showChrome = false
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
@@ -67,6 +109,7 @@ fun MediaViewerScreen(
             val pageRotation = rotations[item.id] ?: 0f
             var scale by remember(item.id) { mutableFloatStateOf(1f) }
             var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+            var boxSize by remember(item.id) { mutableStateOf(IntSize.Zero) }
 
             LaunchedEffect(scale) { scales[item.id] = scale }
 
@@ -74,29 +117,37 @@ fun MediaViewerScreen(
                 .fillMaxSize()
                 .pointerInput(item.id) {
                     detectTapGestures(
-                        onTap = { showChrome = !showChrome },
+                        onTap = {
+                            showChrome = !showChrome
+                            chromeTick++
+                        },
                         onDoubleTap = {
-                            if (scale > 1.05f) {
-                                scale = 1f
-                                offset = Offset.Zero
-                            } else {
-                                scale = 2.5f
+                            val next = when {
+                                scale < 1.5f -> 2f
+                                scale < 3.2f -> 4f
+                                else -> 1f
                             }
+                            scale = next
+                            if (next == 1f) offset = Offset.Zero
+                            chromeTick++
                         }
                     )
                 }
-                .pointerInput(item.id) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                .pointerInput(item.id, boxSize) {
+                    detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 6f)
                         scale = nextScale
-                        offset = if (nextScale <= 1.02f) {
-                            Offset.Zero
+                        if (nextScale <= 1.02f) {
+                            offset = Offset.Zero
                         } else {
-                            Offset(
-                                x = (offset.x + pan.x).coerceIn(-600f, 600f),
-                                y = (offset.y + pan.y).coerceIn(-600f, 600f)
+                            val maxX = ((boxSize.width * (nextScale - 1f)) / 2f).coerceAtLeast(600f)
+                            val maxY = ((boxSize.height * (nextScale - 1f)) / 2f).coerceAtLeast(600f)
+                            offset = Offset(
+                                x = (offset.x + pan.x * nextScale).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y * nextScale).coerceIn(-maxY, maxY)
                             )
                         }
+                        chromeTick++
                     }
                 }
                 .graphicsLayer(
@@ -107,19 +158,25 @@ fun MediaViewerScreen(
                     rotationZ = pageRotation
                 )
 
-            if (item.isVideo) {
-                VideoPlayerPage(
-                    uriString = item.uri.toString(),
-                    isActive = page == pagerState.currentPage,
-                    modifier = transformModifier
-                )
-            } else {
-                AsyncImage(
-                    model = item.uri,
-                    contentDescription = item.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = transformModifier
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { boxSize = it }
+            ) {
+                if (item.isVideo) {
+                    VideoPlayerPage(
+                        uriString = item.uri.toString(),
+                        isActive = page == pagerState.currentPage,
+                        modifier = transformModifier
+                    )
+                } else {
+                    AsyncImage(
+                        model = item.uri,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = transformModifier
+                    )
+                }
             }
         }
 
@@ -127,22 +184,22 @@ fun MediaViewerScreen(
             TopAppBar(
                 title = { Text(current.displayName, maxLines = 1, color = Color.White) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = handleBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.5f)),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.55f)),
                 modifier = Modifier.align(Alignment.TopCenter)
             )
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.5f))
+                    .background(Color.Black.copy(alpha = 0.55f))
                     .padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                IconButton(onClick = { vm.toggleFavorite(current.id) }) {
+                IconButton(onClick = { vm.toggleFavorite(current.id); chromeTick++ }) {
                     Icon(
                         if (current.id in favs) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                         "Favorite",
@@ -151,8 +208,19 @@ fun MediaViewerScreen(
                 }
                 IconButton(onClick = {
                     rotations[current.id] = (currentRotation + 90f) % 360f
+                    chromeTick++
                 }) {
                     Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate", tint = Color.White)
+                }
+                IconButton(onClick = {
+                    setViewerLandscape(!isLandscapeView)
+                    chromeTick++
+                }) {
+                    Icon(
+                        imageVector = Icons.Default.ScreenRotation,
+                        contentDescription = if (isLandscapeView) "Switch to Portrait" else "Switch to Landscape",
+                        tint = if (isLandscapeView) MaterialTheme.colorScheme.primary else Color.White
+                    )
                 }
                 IconButton(onClick = { vm.shareSelected(context, listOf(current)) }) {
                     Icon(Icons.Default.Share, "Share", tint = Color.White)
@@ -175,7 +243,7 @@ fun MediaViewerScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Name: ${current.displayName}")
                     Text("Type: ${current.mimeType}")
-                    Text("Resolution: ${current.width} × ${current.height}")
+                    Text("Resolution: ${current.width} x ${current.height}")
                     Text("Size: ${current.sizeBytes / 1024} KB")
                     Text("Album: ${current.bucketName}")
                     Text("Path: ${current.relativePath}")
@@ -202,6 +270,7 @@ private fun VideoPlayerPage(uriString: String, isActive: Boolean, modifier: Modi
         factory = {
             PlayerView(it).apply {
                 this.player = player
+                useController = false
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT

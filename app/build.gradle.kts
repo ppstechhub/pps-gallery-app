@@ -13,9 +13,13 @@ android {
         applicationId = "com.ppsgallery.app"
         minSdk = 29 // Android 10+
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+        val ciVersionName = (project.findProperty("versionName") as String?) ?: "1.0.0"
+
+        versionCode = ciVersionCode
+        versionName = ciVersionName
         vectorDrawables { useSupportLibrary = true }
+        
     }
 
     buildTypes {
@@ -60,4 +64,3 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-}

@@ -24,6 +24,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
 import com.auragallery.app.data.model.MediaFilter
 import com.auragallery.app.data.model.MediaItem
@@ -63,6 +64,10 @@ fun PhotosScreen(
     val titleText = activeSmartAlbum?.name
         ?: selectedBucketId?.let { id -> albums.firstOrNull { it.bucketId == id }?.name }
         ?: "Photos"
+
+    val pinnedAlbums = remember(albums) {
+        albums.filter { it.isManualPinned || it.isAutoPinned }.take(10)
+    }
 
     Scaffold(
         topBar = {
@@ -153,11 +158,11 @@ fun PhotosScreen(
                 .pointerInput(cols) {
                     detectTransformGestures { _, _, zoom, _ ->
                         pinchAccumulator *= zoom
-                        if (pinchAccumulator > 1.28f) {
-                            vm.setGridColumns(cols - 1) // Zoom in -> larger thumbnails
+                        if (pinchAccumulator > 1.25f) {
+                            vm.setGridColumns(cols - 1)
                             pinchAccumulator = 1f
-                        } else if (pinchAccumulator < 0.78f) {
-                            vm.setGridColumns(cols + 1) // Zoom out -> more columns
+                        } else if (pinchAccumulator < 0.80f) {
+                            vm.setGridColumns(cols + 1)
                             pinchAccumulator = 1f
                         }
                     }
@@ -178,10 +183,28 @@ fun PhotosScreen(
                 }
             }
 
+            // Pinned albums strip (visible on root Photos tab in both By Date and Immersive/Grid views)
+            if (pinnedAlbums.isNotEmpty() && selectedBucketId == null && activeSmartAlbum == null) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(pinnedAlbums, key = { "pin_${it.bucketId}" }) { album ->
+                        AssistChip(
+                            onClick = { vm.selectAlbum(album.bucketId) },
+                            label = { Text(album.name, maxLines = 1) },
+                            leadingIcon = {
+                                Icon(Icons.Default.PushPin, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        )
+                    }
+                }
+            }
+
             if (items.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No media found") }
             } else {
-                val grouped = remember(items, viewMode) {
+                val grouped = remember(items, viewMode, sortOrder) {
                     if (viewMode == PhotosViewMode.IMMERSIVE) {
                         listOf("All" to items)
                     } else {
@@ -222,6 +245,7 @@ fun PhotosScreen(
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
                                         .data(item.uri)
+                                        .decoderFactory(VideoFrameDecoder.Factory())
                                         .size(360)
                                         .crossfade(true)
                                         .build(),
