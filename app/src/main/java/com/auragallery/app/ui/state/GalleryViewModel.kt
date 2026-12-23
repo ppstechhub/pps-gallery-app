@@ -117,44 +117,62 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val filteredMedia: StateFlow<List<MediaItem>> = combine(
-        listOf(_allMedia, favoriteIds, _activeFilter, _selectedBucketId, _activeSmartAlbum, _sortOrder, _searchQuery)
-    ) { args ->
-        @Suppress("UNCHECKED_CAST")
-        val media = args[0] as List<MediaItem>
-        @Suppress("UNCHECKED_CAST")
-        val favs = args[1] as Set<Long>
-        val filter = args[2] as MediaFilter
-        val bucketId = args[3] as String?
-        val smart = args[4] as SmartAlbumType?
-        val sort = args[5] as SortOrder
-        val query = args[6] as String
-        val nowSec = System.currentTimeMillis() / 1000
+    private data class FilterInputs(
+        val media: List<MediaItem>,
+        val favs: Set<Long>,
+        val filter: MediaFilter,
+        val bucketId: String?,
+        val smart: SmartAlbumType?,
+        val sort: SortOrder,
+        val query: String
+    )
 
-        media.filter { item ->
-            val matchesAlbum = bucketId == null || item.bucketId == bucketId
-            val matchesSmart = when (smart) {
+    private val filterInputsFlow: Flow<FilterInputs> = combine(
+        combine(_allMedia, favoriteIds, _activeFilter, _selectedBucketId) { media, favs, filter, bucketId ->
+            Triple(media, favs, filter to bucketId)
+        },
+        combine(_activeSmartAlbum, _sortOrder, _searchQuery) { smart, sort, query ->
+            Triple(smart, sort, query)
+        }
+    ) { left, right ->
+        FilterInputs(
+            media = left.first,
+            favs = left.second,
+            filter = left.third.first,
+            bucketId = left.third.second,
+            smart = right.first,
+            sort = right.second,
+            query = right.third
+        )
+    }
+
+    val filteredMedia: StateFlow<List<MediaItem>> = filterInputsFlow
+    .map { inputs ->
+        val nowSec = System.currentTimeMillis() / 1000
+        inputs.media.filter { item ->
+            val matchesAlbum = inputs.bucketId == null || item.bucketId == inputs.bucketId
+            val matchesSmart = when (inputs.smart) {
                 null -> true
-                SmartAlbumType.FAVORITES -> item.id in favs
+                SmartAlbumType.FAVORITES -> item.id in inputs.favs
                 SmartAlbumType.RECENT -> nowSec - item.dateAddedSec <= 7 * 86400
                 SmartAlbumType.VIDEOS -> item.isVideo
                 SmartAlbumType.MOTION_PHOTOS -> item.isMotionPhoto
                 SmartAlbumType.SCREENSHOTS -> item.isScreenshot
             }
-            val matchesFilter = when (filter) {
+            val matchesFilter = when (inputs.filter) {
                 MediaFilter.ALL -> true
                 MediaFilter.PHOTOS -> !item.isVideo
                 MediaFilter.VIDEOS -> item.isVideo
                 MediaFilter.SCREENSHOTS -> item.isScreenshot
                 MediaFilter.MOTION_PHOTOS -> item.isMotionPhoto
-                MediaFilter.FAVORITES -> item.id in favs
+                MediaFilter.FAVORITES -> item.id in inputs.favs
             }
-            val matchesQuery = query.isBlank() ||
-                    item.displayName.contains(query, ignoreCase = true) ||
-                    item.bucketName.contains(query, ignoreCase = true)
+            val matchesQuery = inputs.query.isBlank() ||
+                    item.displayName.contains(inputs.query, ignoreCase = true) ||
+                    item.bucketName.contains(inputs.query, ignoreCase = true)
             matchesAlbum && matchesSmart && matchesFilter && matchesQuery
         }.let { list ->
-            when (sort) {
+            when (inputs.sort) {
                 SortOrder.NEWEST -> list.sortedByDescending { it.dateAddedSec }
                 SortOrder.OLDEST -> list.sortedBy { it.dateAddedSec }
                 SortOrder.NAME -> list.sortedBy { it.displayName.lowercase() }
@@ -162,7 +180,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 SortOrder.DATE_MODIFIED -> list.sortedByDescending { it.dateModifiedSec }
             }
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
         viewModelScope.launch {
