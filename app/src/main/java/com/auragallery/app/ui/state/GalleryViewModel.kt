@@ -24,7 +24,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         .map { it.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
-    private val albumPrefs: StateFlow> = dao.observeAlbumPrefs()
+    private val albumPrefs: StateFlow<Map<String, AlbumPrefEntity>> = dao.observeAlbumPrefs()
         .map { list -> list.associateBy { it.bucketId } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
