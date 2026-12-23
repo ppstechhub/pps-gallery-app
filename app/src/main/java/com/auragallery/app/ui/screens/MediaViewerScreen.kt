@@ -28,17 +28,31 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auragallery.app.data.model.MediaItem
 import com.auragallery.app.ui.state.GalleryViewModel
 import kotlinx.coroutines.delay
+import java.util.Locale
+
+private data class AudioTrackOption(
+    val label: String,
+    val group: androidx.media3.common.Tracks.Group,
+    val trackIndex: Int
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,6 +68,7 @@ fun MediaViewerScreen(
     ) { items.size }
     val favs by vm.favoriteIds.collectAsState()
     val context = LocalContext.current
+    val view = LocalView.current
 
     val activity = context as? Activity
     var isLandscapeView by remember { mutableStateOf(false) }
@@ -67,15 +82,25 @@ fun MediaViewerScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    // Hide status bar & navigation bar while viewing photos/videos; restore on exit
+    DisposableEffect(activity, view) {
+        val window = activity?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
         onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
     var showChrome by remember { mutableStateOf(true) }
     var showDetails by remember { mutableStateOf(false) }
+    var showAudioDialog by remember { mutableStateOf(false) }
     var chromeTick by remember { mutableIntStateOf(0) }
+    var seekFeedback by remember { mutableStateOf<String?>(null) }
     val rotations = remember { mutableStateMapOf<Long, Float>() }
     val scales = remember { mutableStateMapOf<Long, Float>() }
 
@@ -88,7 +113,9 @@ fun MediaViewerScreen(
     }
 
     BackHandler {
-        if (showDetails) showDetails = false else handleBack()
+        if (showAudioDialog) showAudioDialog = false
+        else if (showDetails) showDetails = false
+        else handleBack()
     }
 
     val current = items.getOrNull(pagerState.currentPage) ?: return
@@ -96,10 +123,17 @@ fun MediaViewerScreen(
     val currentScale = scales[current.id] ?: 1f
     var activePlayer by remember(current.id) { mutableStateOf<ExoPlayer?>(null) }
 
-    LaunchedEffect(current.id, current.isVideo, showChrome, showDetails, chromeTick) {
-        if (current.isVideo && showChrome && !showDetails) {
+    LaunchedEffect(current.id, current.isVideo, showChrome, showDetails, showAudioDialog, chromeTick) {
+        if (current.isVideo && showChrome && !showDetails && !showAudioDialog) {
             delay(3_000L)
             showChrome = false
+        }
+    }
+
+    LaunchedEffect(seekFeedback) {
+        if (seekFeedback != null) {
+            delay(700L)
+            seekFeedback = null
         }
     }
 
@@ -119,21 +153,46 @@ fun MediaViewerScreen(
 
             val transformModifier = Modifier
                 .fillMaxSize()
-                .pointerInput(item.id) {
+                .pointerInput(item.id, item.isVideo, boxSize) {
                     detectTapGestures(
                         onTap = {
                             showChrome = !showChrome
                             chromeTick++
                         },
-                        onDoubleTap = {
-                            val next = when {
-                                scale < 1.5f -> 2f
-                                scale < 3.2f -> 4f
-                                else -> 1f
+                        onDoubleTap = { tapOffset ->
+                            if (item.isVideo) {
+                                val player = if (page == pagerState.currentPage) activePlayer else null
+                                val width = boxSize.width.toFloat().coerceAtLeast(1f)
+                                if (player != null) {
+                                    when {
+                                        tapOffset.x < width * 0.35f -> {
+                                            val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                                            player.seekTo(target)
+                                            seekFeedback = "-10s"
+                                        }
+                                        tapOffset.x > width * 0.65f -> {
+                                            val maxPos = if (player.duration > 0L) player.duration else player.currentPosition + 10_000L
+                                            val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
+                                            player.seekTo(target)
+                                            seekFeedback = "+10s"
+                                        }
+                                        else -> {
+                                            if (player.isPlaying) player.pause() else player.play()
+                                            showChrome = true
+                                        }
+                                    }
+                                }
+                                chromeTick++
+                            } else {
+                                val next = when {
+                                    scale < 1.5f -> 2f
+                                    scale < 3.2f -> 4f
+                                    else -> 1f
+                                }
+                                scale = next
+                                if (next == 1f) offset = Offset.Zero
+                                chromeTick++
                             }
-                            scale = next
-                            if (next == 1f) offset = Offset.Zero
-                            chromeTick++
                         }
                     )
                 }
@@ -189,12 +248,57 @@ fun MediaViewerScreen(
             }
         }
 
+        // Brief left/right double-tap seek indicator
+        if (seekFeedback != null) {
+            val isBack = seekFeedback?.startsWith("-") == true
+            Surface(
+                color = Color.Black.copy(alpha = 0.65f),
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .align(if (isBack) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 32.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isBack) Icons.Default.Replay10 else Icons.Default.Forward10,
+                        contentDescription = null,
+                        tint = Color.White
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(seekFeedback.orEmpty(), color = Color.White, style = MaterialTheme.typography.titleMedium)
+                }
+            }
+        }
+
+        // Centered video transport controls (-10s, Play/Pause, +10s)
+        val playerForCenter = activePlayer
+        if (current.isVideo && showChrome && playerForCenter != null) {
+            VideoCenterTransport(
+                player = playerForCenter,
+                onInteract = { chromeTick++ },
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
         if (showChrome) {
             TopAppBar(
                 title = { Text(current.displayName, maxLines = 1, color = Color.White) },
                 navigationIcon = {
                     IconButton(onClick = handleBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
+                    }
+                },
+                actions = {
+                    val p = activePlayer
+                    if (current.isVideo && p != null) {
+                        VideoTracksActions(
+                            player = p,
+                            onOpenAudioTracks = { showAudioDialog = true; chromeTick++ },
+                            onInteract = { chromeTick++ }
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.55f)),
@@ -208,7 +312,7 @@ fun MediaViewerScreen(
             ) {
                 val player = activePlayer
                 if (current.isVideo && player != null) {
-                    VideoTransportControls(
+                    VideoSlimProgressBar(
                         player = player,
                         onInteract = { chromeTick++ }
                     )
@@ -217,7 +321,7 @@ fun MediaViewerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     IconButton(onClick = { vm.toggleFavorite(current.id); chromeTick++ }) {
@@ -257,6 +361,13 @@ fun MediaViewerScreen(
         }
     }
 
+    if (showAudioDialog && activePlayer != null) {
+        AudioTrackPickerDialog(
+            player = activePlayer!!,
+            onDismiss = { showAudioDialog = false }
+        )
+    }
+
     if (showDetails) {
         AlertDialog(
             onDismissRequest = { showDetails = false },
@@ -265,7 +376,7 @@ fun MediaViewerScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Name: ${current.displayName}")
                     Text("Type: ${current.mimeType}")
-                    Text("Resolution: ${current.width} x${current.height}")
+                    Text("Resolution: ${current.width} x ${current.height}")
                     Text("Size: ${current.sizeBytes / 1024} KB")
                     Text("Album: ${current.bucketName}")
                     Text("Path: ${current.relativePath}")
@@ -312,6 +423,7 @@ private fun VideoPlayerPage(
             PlayerView(it).apply {
                 this.player = player
                 useController = false
+                subtitleView?.setStyle(CaptionStyleCompat.DEFAULT)
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -323,150 +435,64 @@ private fun VideoPlayerPage(
 }
 
 @Composable
-private fun VideoTransportControls(
+private fun VideoCenterTransport(
     player: ExoPlayer,
     onInteract: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var isPlaying by remember(player) { mutableStateOf(player.isPlaying) }
-    var positionMs by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
-    var durationMs by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubMs by remember { mutableLongStateOf(0L) }
-    var speed by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
-    var isMuted by remember(player) { mutableStateOf(player.volume == 0f) }
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (player.duration > 0) durationMs = player.duration
-            }
         }
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
     }
 
-    LaunchedEffect(player, isScrubbing) {
-        while (true) {
-            if (!isScrubbing) {
-                positionMs = player.currentPosition.coerceAtLeast(0L)
-            }
-            if (player.duration > 0) durationMs = player.duration
-            isPlaying = player.isPlaying
-            delay(250L)
-        }
-    }
-
-    Column(
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(28.dp),
+        verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-            .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.72f))
-            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
-                color = Color.White,
-                style = MaterialTheme.typography.labelMedium
-            )
-            Slider(
-                value = if (durationMs > 0L) {
-                    ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f,
-                onValueChange = { frac ->
-                    isScrubbing = true
-                    scrubMs = (frac * durationMs).toLong()
-                    onInteract()
-                },
-                onValueChangeFinished = {
-                    player.seekTo(scrubMs)
-                    positionMs = scrubMs
-                    isScrubbing = false
-                    onInteract()
-                },
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-            )
-            Text(
-                text = formatPlayerTime(durationMs),
-                color = Color.White,
-                style = MaterialTheme.typography.labelMedium
-            )
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            IconButton(onClick = {
+        FilledTonalIconButton(
+            onClick = {
                 val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
                 player.seekTo(target)
-                positionMs = target
                 onInteract()
-            }) {
-                Icon(Icons.Default.Replay10, contentDescription = "Back 10 seconds", tint = Color.White)
-            }
+            },
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = Color.Black.copy(alpha = 0.65f),
+                contentColor = Color.White
+            ),
+            modifier = Modifier.size(56.dp)
+        ) {
+            Icon(Icons.Default.Replay10, contentDescription = "Back 10 seconds", modifier = Modifier.size(30.dp))
+        }
 
-            FilledIconButton(onClick = {
+        FilledIconButton(
+            onClick = {
                 if (player.isPlaying) player.pause() else player.play()
                 isPlaying = player.isPlaying
                 onInteract()
-            }) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause" else "Play"
-                )
-            }
-
-            IconButton(onClick = {
-                val maxPos = if (durationMs > 0L) durationMs else player.currentPosition + 10_000L
-                val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
-                player.seekTo(target)
-                positionMs = target
-                onInteract()
-            }) {
-                Icon(Icons.Default.Forward10, contentDescription = "Forward 10 seconds", tint = Color.White)
-            }
-
-            TextButton(onClick = {
-                speed = when (speed) {
-                    1f -> 1.25f
-                    1.25f -> 1.5f
-                    1.5f -> 2f
-                    else -> 1f
-                }
-                player.setPlaybackSpeed(speed)
-                onInteract()
-            }) {
-                Text("${speed}x", color = Color.White)
-            }
-
-            IconButton(onClick = {
-                isMuted = !isMuted
-                player.volume = if (isMuted) 0f else 1f
-                onInteract()
-            }) {
-                Icon(
-                    imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                    contentDescription = if (isMuted) "Unmute" else "Mute",
-                    tint = Color.White
-                )
-            }
+            },
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = Color.Black.copy(alpha = 0.72f),
+                contentColor = Color.White
+            ),
+            modifier = Modifier.size(72.dp)
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "Pause" else "Play",
+                modifier = Modifier.size(40.dp)
+            )
         }
-    }
-}
 
-private fun formatPlayerTime(ms: Long): String {
-    val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    val h = totalSec / 3600L
-    val m = (totalSec % 3600L) / 60L
-    val s = totalSec % 60L
-    return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
-}
+        FilledTonalIconButton(
+            onClick = {
+                val maxPos = if (player.duration > 0L) player.duration else player.currentPosition + 10_000L
+                val target = (player.currentPosition + 10_000L).coerceAtMost(maxPos)
+                player.seekTo(target
