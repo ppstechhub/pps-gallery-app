@@ -1,0 +1,128 @@
+name: Build Pps Gallery APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Install SVG rasterizer (librsvg)
+        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+
+      - name: Rasterize Pps Gallery icon to mipmap PNGs
+        run: |
+          python3 - <<'EOF'
+          import subprocess, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          res_dir = Path("app/src/main/res")
+          bg_xml = res_dir / "drawable/ic_launcher_background.xml"
+          fg_xml = res_dir / "drawable/ic_launcher_foreground.xml"
+
+          def android_color(hex_str: str) -> str:
+              h = hex_str.strip().lstrip("#")
+              if len(h) == 8:
+                  a, rgb = int(h[:2], 16) / 255.0, h[2:]
+                  return f"rgba({int(rgb[0:2],16)},{int(rgb[2:4],16)},{int(rgb[4:6],16)},{a:.3f})"
+              if len(h) == 6:
+                  return f"#{h}"
+              return "#FFFFFF"
+
+          def parse_paths(xml_path: Path, prefix: str):
+              tree = ET.parse(xml_path)
+              root = tree.getroot()
+              ns_aapt = "{http://schemas.android.com/aapt}"
+              out = []
+              idx = 0
+              for elem in root.iter():
+                  if elem.tag.endswith("path"):
+                      d = elem.attrib.get("{http://schemas.android.com/apk/res/android}pathData", "")
+                      fill = elem.attrib.get("{http://schemas.android.com/apk/res/android}fillColor")
+                      grad = elem.find(f".//{ns_aapt}gradient")
+                      if grad is not None:
+                          gid = f"{prefix}_grad_{idx}"
+                          idx += 1
+                          gtype = grad.attrib.get("{http://schemas.android.com/apk/res/android}type", "linear")
+                          stops = []
+                          for item in grad:
+                              if item.tag.endswith("item"):
+                                  offset = item.attrib.get("{http://schemas.android.com/apk/res/android}offset", "0")
+                                  color = android_color(item.attrib.get("{http://schemas.android.com/apk/res/android}color", "#FFF"))
+                                  stops.append(f'<stop offset="{offset}" stop-color="{color}"/>')
+                          if gtype == "radial":
+                              cx = grad.attrib.get("{http://schemas.android.com/apk/res/android}centerX", "54")
+                              cy = grad.attrib.get("{http://schemas.android.com/apk/res/android}centerY", "54")
+                              r = grad.attrib.get("{http://schemas.android.com/apk/res/android}gradientRadius", "54")
+                              grad_svg = f'<radialGradient id="{gid}" cx="{cx}" cy="{cy}" r="{r}" gradientUnits="userSpaceOnUse">{"".join(stops)}</radialGradient>'
+                          else:
+                              x1 = grad.attrib.get("{http://schemas.android.com/apk/res/android}startX", "0")
+                              y1 = grad.attrib.get("{http://schemas.android.com/apk/res/android}startY", "0")
+                              x2 = grad.attrib.get("{http://schemas.android.com/apk/res/android}endX", "108")
+                              y2 = grad.attrib.get("{http://schemas.android.com/apk/res/android}endY", "108")
+                              grad_svg = f'<linearGradient id="{gid}" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" gradientUnits="userSpaceOnUse">{"".join(stops)}</linearGradient>'
+                          out.append(("DEF", grad_svg))
+                          out.append(("PATH", f'<path d="{d}" fill="url(#{gid})"/>'))
+                      elif fill:
+                          out.append(("PATH", f'<path d="{d}" fill="{android_color(fill)}"/>'))
+              return out
+
+          bg_items = parse_paths(bg_xml, "bg")
+          fg_items = parse_paths(fg_xml, "fg")
+
+          defs = [x[1] for x in (bg_items + fg_items) if x[0] == "DEF"]
+          paths = [x[1] for x in (bg_items + fg_items) if x[0] == "PATH"]
+
+          svg_path = Path("/tmp/pps_gallery_icon.svg")
+          svg_path.write_text(
+              f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="1024" height="1024">'
+              f'<defs>{"".join(defs)}</defs>{"".join(paths)}</svg>'
+          )
+
+          densities = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, size in densities.items():
+              out_dir = res_dir / folder
+              out_dir.mkdir(parents=True, exist_ok=True)
+              for name in ("ic_launcher.png", "ic_launcher_round.png"):
+                  subprocess.run(
+                      ["rsvg-convert", "-w", str(size), "-h", str(size), str(svg_path), "-o", str(out_dir / name)],
+                      check=True,
+                  )
+          EOF
+
+      - name: Assemble Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pps-Gallery-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
