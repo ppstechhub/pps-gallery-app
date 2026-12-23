@@ -145,6 +145,24 @@ class MediaRepository(private val context: Context) {
         }
     }
 
+    /** Creates an album folder in Pictures/<folderName> via MediaStore */
+    suspend fun createAlbumFolder(folderName: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = folderName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            require(clean.isNotEmpty()) { "Folder name cannot be empty" }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, ".nomedia_placeholder_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$clean/")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = resolver.insert(collection, values) ?: error("Unable to create folder")
+            resolver.delete(uri, null, null)
+            clean
+        }
+    }
+
     private fun uniqueDisplayName(original: String): String {
         val dot = original.lastIndexOf('.')
         return if (dot > 0) {

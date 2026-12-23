@@ -3,6 +3,7 @@ package com.auragallery.app
 import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -31,6 +32,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val themeMode by vm.themeMode.collectAsState()
             val allItems by vm.filteredMedia.collectAsState()
+            val selectedIds by vm.selectedIds.collectAsState()
+            val selectedBucketId by vm.selectedBucketId.collectAsState()
 
             var tab by remember { mutableIntStateOf(0) }
             var viewingIndex by remember { mutableStateOf<Int?>(null) }
@@ -54,6 +57,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Step back through dialogs, selection, settings, album view, and tabs before exiting
+            BackHandler(
+                enabled = copyMoveDialog != null ||
+                        selectedIds.isNotEmpty() ||
+                        showSettings ||
+                        selectedBucketId != null ||
+                        tab != 0
+            ) {
+                when {
+                    copyMoveDialog != null -> copyMoveDialog = null
+                    selectedIds.isNotEmpty() -> vm.clearSelection()
+                    showSettings -> showSettings = false
+                    selectedBucketId != null -> {
+                        vm.selectAlbum(null)
+                        tab = 1 // Return to Albums tab
+                    }
+                    tab != 0 -> tab = 0
+                }
+            }
+
             AuraGalleryTheme(mode = themeMode) {
                 PermissionsGate(onGranted = { vm.refresh() }) {
                     when {
@@ -69,20 +92,20 @@ class MainActivity : ComponentActivity() {
                             bottomBar = {
                                 NavigationBar {
                                     NavigationBarItem(
-                                        selected = tab == 0,
-                                        onClick = { tab = 0 },
+                                        selected = tab == 0 && selectedBucketId == null,
+                                        onClick = { vm.selectAlbum(null); tab = 0 },
                                         icon = { Icon(Icons.Default.PhotoLibrary, "Photos") },
                                         label = { Text("Photos") }
                                     )
                                     NavigationBarItem(
-                                        selected = tab == 1,
-                                        onClick = { tab = 1 },
+                                        selected = tab == 1 || selectedBucketId != null,
+                                        onClick = { vm.selectAlbum(null); tab = 1 },
                                         icon = { Icon(Icons.Default.Folder, "Albums") },
                                         label = { Text("Albums") }
                                     )
                                     NavigationBarItem(
                                         selected = tab == 2,
-                                        onClick = { tab = 2 },
+                                        onClick = { vm.selectAlbum(null); tab = 2 },
                                         icon = { Icon(Icons.Default.Explore, "Explore") },
                                         label = { Text("Explore") }
                                     )
@@ -96,10 +119,34 @@ class MainActivity : ComponentActivity() {
                                         onOpenMedia = { item -> viewingIndex = allItems.indexOfFirst { it.id == item.id }.takeIf { it >= 0 } },
                                         onOpenSettings = { showSettings = true },
                                         onDeleteItems = { requestDelete(it) },
-                                        onCopyOrMove = { items, isMove -> copyMoveDialog = items to isMove }
+                                        onCopyOrMove = { items, isMove -> copyMoveDialog = items to isMove },
+                                        onExitAlbum = if (selectedBucketId != null || vm.activeSmartAlbum.value != null) {
+                                            {
+                                                vm.selectAlbum(null)
+                                                vm.selectSmartAlbum(null)
+                                                tab = 1
+                                            }
+                                        } else null
                                     )
-                                    1 -> AlbumsScreen(vm = vm, onOpenAlbum = { _ -> vm.setFilter(MediaFilter.ALL); tab = 0 })
-                                    2 -> ExploreScreen(vm = vm, onSelectFilter = { f -> vm.setFilter(f); tab = 0 })
+                                    // Inside MainActivity.kt when-branch for tab == 1 and tab == 2:
+                                    1 -> AlbumsScreen(
+                                        vm = vm,
+                                        onOpenAlbum = { bucketId ->
+                                            vm.setFilter(MediaFilter.ALL)
+                                            vm.selectAlbum(bucketId)
+                                            tab = 0
+                                        },
+                                        onOpenSmartAlbum = { smartType ->
+                                            vm.setFilter(MediaFilter.ALL)
+                                            vm.selectSmartAlbum(smartType)
+                                            tab = 0
+                                        }
+                                    )
+                                    2 -> ExploreScreen(vm = vm, onSelectFilter = { f ->
+                                        vm.selectAlbum(null)
+                                        vm.setFilter(f)
+                                        tab = 0
+                                    })
                                 }
                             }
                         }
