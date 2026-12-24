@@ -11,9 +11,9 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
@@ -90,7 +90,6 @@ fun MediaViewerScreen(
         }
     }
 
-    // Hide status bar & navigation bar while viewing photos/videos; restore on exit
     DisposableEffect(activity, view) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -112,7 +111,6 @@ fun MediaViewerScreen(
     var seekFeedback by remember { mutableStateOf<String?>(null) }
     var videoFitMode by remember { mutableStateOf(VideoFitMode.FIT) }
     var loopVideo by remember { mutableStateOf(false) }
-    val rotations = remember { mutableStateMapOf<Long, Float>() }
     val scales = remember { mutableStateMapOf<Long, Float>() }
 
     val handleBack: () -> Unit = {
@@ -130,11 +128,9 @@ fun MediaViewerScreen(
     }
 
     val current = items.getOrNull(pagerState.currentPage) ?: return
-    val currentRotation = rotations[current.id] ?: 0f
     val currentScale = scales[current.id] ?: 1f
     var activePlayer by remember(current.id) { mutableStateOf<ExoPlayer?>(null) }
 
-    // Keep controls visible while scrubbing, audio dialog, or details are open; otherwise auto-hide after 3s
     LaunchedEffect(
         current.id,
         current.isVideo,
@@ -164,7 +160,6 @@ fun MediaViewerScreen(
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = items[page]
-            val pageRotation = rotations[item.id] ?: 0f
             var scale by remember(item.id) { mutableFloatStateOf(1f) }
             var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
             var boxSize by remember(item.id) { mutableStateOf(IntSize.Zero) }
@@ -237,8 +232,7 @@ fun MediaViewerScreen(
                     scaleX = scale,
                     scaleY = scale,
                     translationX = offset.x,
-                    translationY = offset.y,
-                    rotationZ = pageRotation
+                    translationY = offset.y
                 )
 
             Box(
@@ -270,7 +264,6 @@ fun MediaViewerScreen(
             }
         }
 
-        // Brief left/right double-tap seek indicator
         if (seekFeedback != null) {
             val isBack = seekFeedback?.startsWith("-") == true
             Surface(
@@ -295,7 +288,6 @@ fun MediaViewerScreen(
             }
         }
 
-        // Centered video transport controls (-10s, Play/Pause, +10s)
         val playerForCenter = activePlayer
         if (current.isVideo && showChrome && playerForCenter != null) {
             VideoCenterTransport(
@@ -372,12 +364,6 @@ fun MediaViewerScreen(
                             "Favorite",
                             tint = if (current.id in favs) Color(0xFFFF4D6D) else Color.White
                         )
-                    }
-                    IconButton(onClick = {
-                        rotations[current.id] = (currentRotation + 90f) % 360f
-                        chromeTick++
-                    }) {
-                        Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate 90°", tint = Color.White)
                     }
                     IconButton(onClick = {
                         setViewerLandscape(!isLandscapeView)
@@ -565,6 +551,7 @@ private fun VideoCenterTransport(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VideoSlimProgressBar(
     player: ExoPlayer,
@@ -576,6 +563,7 @@ private fun VideoSlimProgressBar(
     var durationMs by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
     var isScrubbing by remember { mutableStateOf(false) }
     var resumeAfterScrub by remember { mutableStateOf(false) }
+    var lastSeekWallMs by remember { mutableLongStateOf(0L) }
     var scrubMs by remember { mutableLongStateOf(0L) }
     var speed by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
     var isMuted by remember(player) { mutableStateOf(player.volume == 0f) }
@@ -602,21 +590,23 @@ private fun VideoSlimProgressBar(
         modifier = modifier
             .fillMaxWidth()
             .background(Color.Black.copy(alpha = 0.72f))
-            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp)
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 0.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().height(20.dp)
+            modifier = Modifier.fillMaxWidth().height(16.dp)
         ) {
             Text(
                 text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
                 color = Color.White,
                 style = MaterialTheme.typography.labelSmall
             )
+            val fraction = if (durationMs > 0L) {
+                ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+
             Slider(
-                value = if (durationMs > 0L) {
-                    ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f,
+                value = fraction,
                 onValueChange = { frac ->
                     if (!isScrubbing) {
                         isScrubbing = true
@@ -625,8 +615,12 @@ private fun VideoSlimProgressBar(
                         onScrubStateChange(true)
                     }
                     scrubMs = (frac * durationMs).toLong()
-                    player.seekTo(scrubMs)
                     positionMs = scrubMs
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastSeekWallMs >= 90L) {
+                        lastSeekWallMs = now
+                        player.seekTo(scrubMs)
+                    }
                     onInteract()
                 },
                 onValueChangeFinished = {
@@ -635,18 +629,36 @@ private fun VideoSlimProgressBar(
                     val shouldResume = resumeAfterScrub
                     isScrubbing = false
                     resumeAfterScrub = false
+                    lastSeekWallMs = 0L
                     onScrubStateChange(false)
                     if (shouldResume) {
                         player.play()
                     }
                     onInteract()
                 },
-                colors = SliderDefaults.colors(
-                    thumbColor = Color.White,
-                    activeTrackColor = Color.White,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.30f)
-                ),
-                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(20.dp)
+                thumb = {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .background(Color.White, CircleShape)
+                    )
+                },
+                track = { sliderState ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(Color.White.copy(alpha = 0.30f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(sliderState.value.coerceIn(0f, 1f))
+                                .fillMaxHeight()
+                                .background(Color.White)
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(16.dp)
             )
             Text(
                 text = formatPlayerTime(durationMs),
@@ -658,7 +670,7 @@ private fun VideoSlimProgressBar(
         Row(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().height(32.dp)
+            modifier = Modifier.fillMaxWidth().height(30.dp)
         ) {
             if (isScrubbing) {
                 Text(
@@ -691,7 +703,7 @@ private fun VideoSlimProgressBar(
                     player.volume = if (isMuted) 0f else 1f
                     onInteract()
                 },
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(30.dp)
             ) {
                 Icon(
                     imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
