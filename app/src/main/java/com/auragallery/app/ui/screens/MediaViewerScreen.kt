@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -50,8 +51,8 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.auragallery.app.data.model.MediaItem
 import com.auragallery.app.ui.state.GalleryViewModel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private data class AudioTrackOption(
@@ -123,6 +124,7 @@ fun MediaViewerScreen(
         if (isPlayerLocked) {
             isPlayerLocked = false
             showChrome = true
+            chromeTick++
         } else if (isLandscapeView) {
             setViewerLandscape(false)
         } else {
@@ -172,6 +174,7 @@ fun MediaViewerScreen(
         }
     }
 
+    // Auto-hide controls (and the locked Unlock chip) after 3s unless scrubbing or in a dialog
     LaunchedEffect(
         current.id,
         current.isVideo,
@@ -185,7 +188,6 @@ fun MediaViewerScreen(
         if (
             current.isVideo &&
             showChrome &&
-            !isPlayerLocked &&
             !showDetails &&
             !showAudioDialog &&
             !isScrubbingVideo
@@ -222,6 +224,7 @@ fun MediaViewerScreen(
                         onTap = {
                             if (isPlayerLocked) {
                                 showChrome = true
+                                chromeTick++
                             } else {
                                 showChrome = !showChrome
                                 chromeTick++
@@ -343,7 +346,7 @@ fun MediaViewerScreen(
             }
         }
 
-        // Floating Unlock button when player controls are locked
+        // Floating Unlock button when player controls are locked (auto-hides after 3s)
         if (current.isVideo && isPlayerLocked && showChrome) {
             FilledTonalButton(
                 onClick = {
@@ -407,6 +410,7 @@ fun MediaViewerScreen(
                             onLockToggle = {
                                 isPlayerLocked = true
                                 showChrome = true
+                                chromeTick++
                             },
                             onInteract = { chromeTick++ }
                         )
@@ -659,6 +663,8 @@ private fun VideoSlimProgressBar(
         label = "seekThumbSize"
     )
 
+    val timerMinWidth = if (durationMs >= 3_600_000L) 58.dp else 44.dp
+
     LaunchedEffect(player, isScrubbing) {
         while (true) {
             if (!isScrubbing) {
@@ -690,7 +696,9 @@ private fun VideoSlimProgressBar(
             Text(
                 text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
                 color = Color.White,
-                style = MaterialTheme.typography.labelSmall
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(min = timerMinWidth)
             )
             val fraction = if (durationMs > 0L) {
                 ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -765,7 +773,9 @@ private fun VideoSlimProgressBar(
             Text(
                 text = formatPlayerTime(durationMs),
                 color = Color.White,
-                style = MaterialTheme.typography.labelSmall
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.Start,
+                modifier = Modifier.widthIn(min = timerMinWidth)
             )
         }
 
