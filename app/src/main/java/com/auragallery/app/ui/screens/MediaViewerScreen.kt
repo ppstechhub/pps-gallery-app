@@ -41,6 +41,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
@@ -54,6 +55,12 @@ private data class AudioTrackOption(
     val group: Tracks.Group,
     val trackIndex: Int
 )
+
+private enum class VideoFitMode(val label: String, val resizeMode: Int) {
+    FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    FILL("Fill", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    STRETCH("Stretch", AspectRatioFrameLayout.RESIZE_MODE_FILL)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,8 +107,11 @@ fun MediaViewerScreen(
     var showChrome by remember { mutableStateOf(true) }
     var showDetails by remember { mutableStateOf(false) }
     var showAudioDialog by remember { mutableStateOf(false) }
+    var isScrubbingVideo by remember { mutableStateOf(false) }
     var chromeTick by remember { mutableIntStateOf(0) }
     var seekFeedback by remember { mutableStateOf<String?>(null) }
+    var videoFitMode by remember { mutableStateOf(VideoFitMode.FIT) }
+    var loopVideo by remember { mutableStateOf(false) }
     val rotations = remember { mutableStateMapOf<Long, Float>() }
     val scales = remember { mutableStateMapOf<Long, Float>() }
 
@@ -124,8 +134,17 @@ fun MediaViewerScreen(
     val currentScale = scales[current.id] ?: 1f
     var activePlayer by remember(current.id) { mutableStateOf<ExoPlayer?>(null) }
 
-    LaunchedEffect(current.id, current.isVideo, showChrome, showDetails, showAudioDialog, chromeTick) {
-        if (current.isVideo && showChrome && !showDetails && !showAudioDialog) {
+    // Keep controls visible while scrubbing, audio dialog, or details are open; otherwise auto-hide after 3s
+    LaunchedEffect(
+        current.id,
+        current.isVideo,
+        showChrome,
+        showDetails,
+        showAudioDialog,
+        isScrubbingVideo,
+        chromeTick
+    ) {
+        if (current.isVideo && showChrome && !showDetails && !showAudioDialog && !isScrubbingVideo) {
             delay(3_000L)
             showChrome = false
         }
@@ -231,6 +250,8 @@ fun MediaViewerScreen(
                     VideoPlayerPage(
                         uriString = item.uri.toString(),
                         isActive = page == pagerState.currentPage,
+                        resizeMode = videoFitMode.resizeMode,
+                        loopEnabled = loopVideo,
                         modifier = transformModifier,
                         onPlayerReady = { player ->
                             if (page == pagerState.currentPage) {
@@ -297,6 +318,21 @@ fun MediaViewerScreen(
                     if (current.isVideo && p != null) {
                         VideoTracksActions(
                             player = p,
+                            loopEnabled = loopVideo,
+                            fitMode = videoFitMode,
+                            onToggleLoop = {
+                                loopVideo = !loopVideo
+                                p.repeatMode = if (loopVideo) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+                                chromeTick++
+                            },
+                            onCycleFitMode = {
+                                videoFitMode = when (videoFitMode) {
+                                    VideoFitMode.FIT -> VideoFitMode.FILL
+                                    VideoFitMode.FILL -> VideoFitMode.STRETCH
+                                    VideoFitMode.STRETCH -> VideoFitMode.FIT
+                                }
+                                chromeTick++
+                            },
                             onOpenAudioTracks = { showAudioDialog = true; chromeTick++ },
                             onInteract = { chromeTick++ }
                         )
@@ -310,11 +346,16 @@ fun MediaViewerScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
             ) {
                 val player = activePlayer
                 if (current.isVideo && player != null) {
                     VideoSlimProgressBar(
                         player = player,
+                        onScrubStateChange = { scrubbing ->
+                            isScrubbingVideo = scrubbing
+                            chromeTick++
+                        },
                         onInteract = { chromeTick++ }
                     )
                 }
@@ -322,7 +363,7 @@ fun MediaViewerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(vertical = 6.dp),
+                        .padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     IconButton(onClick = { vm.toggleFavorite(current.id); chromeTick++ }) {
@@ -336,7 +377,7 @@ fun MediaViewerScreen(
                         rotations[current.id] = (currentRotation + 90f) % 360f
                         chromeTick++
                     }) {
-                        Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate", tint = Color.White)
+                        Icon(Icons.AutoMirrored.Filled.RotateRight, "Rotate 90°", tint = Color.White)
                     }
                     IconButton(onClick = {
                         setViewerLandscape(!isLandscapeView)
@@ -392,6 +433,8 @@ fun MediaViewerScreen(
 private fun VideoPlayerPage(
     uriString: String,
     isActive: Boolean,
+    resizeMode: Int,
+    loopEnabled: Boolean,
     modifier: Modifier = Modifier,
     onPlayerReady: (ExoPlayer?) -> Unit
 ) {
@@ -401,6 +444,15 @@ private fun VideoPlayerPage(
             setMediaItem(ExoMediaItem.fromUri(uriString))
             prepare()
         }
+    }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    LaunchedEffect(loopEnabled, player) {
+        player.repeatMode = if (loopEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
+    LaunchedEffect(resizeMode, playerViewRef) {
+        playerViewRef?.resizeMode = resizeMode
     }
 
     LaunchedEffect(isActive, player) {
@@ -414,6 +466,7 @@ private fun VideoPlayerPage(
 
     DisposableEffect(player) {
         onDispose {
+            playerViewRef = null
             onPlayerReady(null)
             player.release()
         }
@@ -424,11 +477,13 @@ private fun VideoPlayerPage(
             PlayerView(it).apply {
                 this.player = player
                 useController = false
+                this.resizeMode = resizeMode
                 subtitleView?.setStyle(CaptionStyleCompat.DEFAULT)
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
+                playerViewRef = this
             }
         },
         modifier = modifier
@@ -513,12 +568,14 @@ private fun VideoCenterTransport(
 @Composable
 private fun VideoSlimProgressBar(
     player: ExoPlayer,
+    onScrubStateChange: (Boolean) -> Unit,
     onInteract: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var positionMs by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
     var durationMs by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
     var isScrubbing by remember { mutableStateOf(false) }
+    var resumeAfterScrub by remember { mutableStateOf(false) }
     var scrubMs by remember { mutableLongStateOf(0L) }
     var speed by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
     var isMuted by remember(player) { mutableStateOf(player.volume == 0f) }
@@ -533,15 +590,23 @@ private fun VideoSlimProgressBar(
         }
     }
 
+    DisposableEffect(player) {
+        onDispose {
+            if (isScrubbing && resumeAfterScrub) {
+                player.play()
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.70f))
-            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .background(Color.Black.copy(alpha = 0.72f))
+            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().height(28.dp)
+            modifier = Modifier.fillMaxWidth().height(20.dp)
         ) {
             Text(
                 text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
@@ -553,14 +618,27 @@ private fun VideoSlimProgressBar(
                     ((if (isScrubbing) scrubMs else positionMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
                 } else 0f,
                 onValueChange = { frac ->
-                    isScrubbing = true
+                    if (!isScrubbing) {
+                        isScrubbing = true
+                        resumeAfterScrub = player.isPlaying || player.playWhenReady
+                        player.pause()
+                        onScrubStateChange(true)
+                    }
                     scrubMs = (frac * durationMs).toLong()
+                    player.seekTo(scrubMs)
+                    positionMs = scrubMs
                     onInteract()
                 },
                 onValueChangeFinished = {
                     player.seekTo(scrubMs)
                     positionMs = scrubMs
+                    val shouldResume = resumeAfterScrub
                     isScrubbing = false
+                    resumeAfterScrub = false
+                    onScrubStateChange(false)
+                    if (shouldResume) {
+                        player.play()
+                    }
                     onInteract()
                 },
                 colors = SliderDefaults.colors(
@@ -568,7 +646,7 @@ private fun VideoSlimProgressBar(
                     activeTrackColor = Color.White,
                     inactiveTrackColor = Color.White.copy(alpha = 0.30f)
                 ),
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(20.dp)
             )
             Text(
                 text = formatPlayerTime(durationMs),
@@ -580,8 +658,17 @@ private fun VideoSlimProgressBar(
         Row(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().height(32.dp)
         ) {
+            if (isScrubbing) {
+                Text(
+                    text = "Paused • Seeking",
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             TextButton(
                 onClick = {
                     speed = when (speed) {
@@ -604,7 +691,7 @@ private fun VideoSlimProgressBar(
                     player.volume = if (isMuted) 0f else 1f
                     onInteract()
                 },
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(32.dp)
             ) {
                 Icon(
                     imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
@@ -619,11 +706,30 @@ private fun VideoSlimProgressBar(
 @Composable
 private fun VideoTracksActions(
     player: ExoPlayer,
+    loopEnabled: Boolean,
+    fitMode: VideoFitMode,
+    onToggleLoop: () -> Unit,
+    onCycleFitMode: () -> Unit,
     onOpenAudioTracks: () -> Unit,
     onInteract: () -> Unit
 ) {
     var captionsEnabled by remember(player) {
         mutableStateOf(!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+    }
+
+    IconButton(onClick = onToggleLoop) {
+        Icon(
+            imageVector = Icons.Default.Repeat,
+            contentDescription = if (loopEnabled) "Loop On" else "Loop Off",
+            tint = if (loopEnabled) MaterialTheme.colorScheme.primary else Color.White
+        )
+    }
+
+    TextButton(
+        onClick = onCycleFitMode,
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+    ) {
+        Text(fitMode.label, color = Color.White, style = MaterialTheme.typography.labelMedium)
     }
 
     IconButton(onClick = {
