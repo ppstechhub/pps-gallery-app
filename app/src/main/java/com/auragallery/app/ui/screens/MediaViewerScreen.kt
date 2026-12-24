@@ -2,9 +2,12 @@ package com.auragallery.app.ui.screens
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.os.SystemClock
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -48,6 +51,7 @@ import coil.compose.AsyncImage
 import com.auragallery.app.data.model.MediaItem
 import com.auragallery.app.ui.state.GalleryViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.awaitCancellation
 import java.util.Locale
 
 private data class AudioTrackOption(
@@ -99,11 +103,13 @@ fun MediaViewerScreen(
         }
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
     var showChrome by remember { mutableStateOf(true) }
+    var isPlayerLocked by remember { mutableStateOf(false) }
     var showDetails by remember { mutableStateOf(false) }
     var showAudioDialog by remember { mutableStateOf(false) }
     var isScrubbingVideo by remember { mutableStateOf(false) }
@@ -114,7 +120,10 @@ fun MediaViewerScreen(
     val scales = remember { mutableStateMapOf<Long, Float>() }
 
     val handleBack: () -> Unit = {
-        if (isLandscapeView) {
+        if (isPlayerLocked) {
+            isPlayerLocked = false
+            showChrome = true
+        } else if (isLandscapeView) {
             setViewerLandscape(false)
         } else {
             onBack()
@@ -131,16 +140,56 @@ fun MediaViewerScreen(
     val currentScale = scales[current.id] ?: 1f
     var activePlayer by remember(current.id) { mutableStateOf<ExoPlayer?>(null) }
 
+    // Keep screen awake only while a video is actively playing
+    LaunchedEffect(current.id, current.isVideo, activePlayer) {
+        val window = activity?.window ?: return@LaunchedEffect
+        val player = activePlayer
+        if (!current.isVideo || player == null) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            return@LaunchedEffect
+        }
+
+        fun syncKeepScreenOn(playing: Boolean) {
+            if (playing) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+
+        syncKeepScreenOn(player.isPlaying)
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                syncKeepScreenOn(isPlaying)
+            }
+        }
+        player.addListener(listener)
+        try {
+            awaitCancellation()
+        } finally {
+            player.removeListener(listener)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     LaunchedEffect(
         current.id,
         current.isVideo,
         showChrome,
+        isPlayerLocked,
         showDetails,
         showAudioDialog,
         isScrubbingVideo,
         chromeTick
     ) {
-        if (current.isVideo && showChrome && !showDetails && !showAudioDialog && !isScrubbingVideo) {
+        if (
+            current.isVideo &&
+            showChrome &&
+            !isPlayerLocked &&
+            !showDetails &&
+            !showAudioDialog &&
+            !isScrubbingVideo
+        ) {
             delay(3_000L)
             showChrome = false
         }
@@ -156,7 +205,7 @@ fun MediaViewerScreen(
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = currentScale <= 1.02f,
+            userScrollEnabled = !isPlayerLocked && currentScale <= 1.02f,
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = items[page]
@@ -168,13 +217,18 @@ fun MediaViewerScreen(
 
             val transformModifier = Modifier
                 .fillMaxSize()
-                .pointerInput(item.id, item.isVideo, boxSize) {
+                .pointerInput(item.id, item.isVideo, isPlayerLocked, boxSize) {
                     detectTapGestures(
                         onTap = {
-                            showChrome = !showChrome
-                            chromeTick++
+                            if (isPlayerLocked) {
+                                showChrome = true
+                            } else {
+                                showChrome = !showChrome
+                                chromeTick++
+                            }
                         },
                         onDoubleTap = { tapOffset ->
+                            if (isPlayerLocked) return@detectTapGestures
                             if (item.isVideo) {
                                 val player = if (page == pagerState.currentPage) activePlayer else null
                                 val width = boxSize.width.toFloat().coerceAtLeast(1f)
@@ -211,8 +265,9 @@ fun MediaViewerScreen(
                         }
                     )
                 }
-                .pointerInput(item.id, boxSize) {
+                .pointerInput(item.id, isPlayerLocked, boxSize) {
                     detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
+                        if (isPlayerLocked) return@detectTransformGestures
                         val nextScale = (scale * zoom).coerceIn(1f, 6f)
                         scale = nextScale
                         if (nextScale <= 1.02f) {
@@ -264,7 +319,7 @@ fun MediaViewerScreen(
             }
         }
 
-        if (seekFeedback != null) {
+        if (seekFeedback != null && !isPlayerLocked) {
             val isBack = seekFeedback?.startsWith("-") == true
             Surface(
                 color = Color.Black.copy(alpha = 0.65f),
@@ -288,8 +343,31 @@ fun MediaViewerScreen(
             }
         }
 
+        // Floating Unlock button when player controls are locked
+        if (current.isVideo && isPlayerLocked && showChrome) {
+            FilledTonalButton(
+                onClick = {
+                    isPlayerLocked = false
+                    showChrome = true
+                    chromeTick++
+                },
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = Color.Black.copy(alpha = 0.72f),
+                    contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(16.dp)
+            ) {
+                Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Unlock")
+            }
+        }
+
         val playerForCenter = activePlayer
-        if (current.isVideo && showChrome && playerForCenter != null) {
+        if (current.isVideo && showChrome && !isPlayerLocked && playerForCenter != null) {
             VideoCenterTransport(
                 player = playerForCenter,
                 onInteract = { chromeTick++ },
@@ -297,7 +375,7 @@ fun MediaViewerScreen(
             )
         }
 
-        if (showChrome) {
+        if (showChrome && !isPlayerLocked) {
             TopAppBar(
                 title = { Text(current.displayName, maxLines = 1, color = Color.White) },
                 navigationIcon = {
@@ -326,6 +404,10 @@ fun MediaViewerScreen(
                                 chromeTick++
                             },
                             onOpenAudioTracks = { showAudioDialog = true; chromeTick++ },
+                            onLockToggle = {
+                                isPlayerLocked = true
+                                showChrome = true
+                            },
                             onInteract = { chromeTick++ }
                         )
                     }
@@ -568,6 +650,15 @@ private fun VideoSlimProgressBar(
     var speed by remember(player) { mutableFloatStateOf(player.playbackParameters.speed) }
     var isMuted by remember(player) { mutableStateOf(player.volume == 0f) }
 
+    val trackHeight by animateDpAsState(
+        targetValue = if (isScrubbing) 6.dp else 3.dp,
+        label = "seekTrackHeight"
+    )
+    val thumbSize by animateDpAsState(
+        targetValue = if (isScrubbing) 16.dp else 10.dp,
+        label = "seekThumbSize"
+    )
+
     LaunchedEffect(player, isScrubbing) {
         while (true) {
             if (!isScrubbing) {
@@ -594,7 +685,7 @@ private fun VideoSlimProgressBar(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().height(16.dp)
+            modifier = Modifier.fillMaxWidth().height(24.dp)
         ) {
             Text(
                 text = formatPlayerTime(if (isScrubbing) scrubMs else positionMs),
@@ -616,7 +707,7 @@ private fun VideoSlimProgressBar(
                     }
                     scrubMs = (frac * durationMs).toLong()
                     positionMs = scrubMs
-                    val now = android.os.SystemClock.elapsedRealtime()
+                    val now = SystemClock.elapsedRealtime()
                     if (now - lastSeekWallMs >= 90L) {
                         lastSeekWallMs = now
                         player.seekTo(scrubMs)
@@ -638,27 +729,38 @@ private fun VideoSlimProgressBar(
                 },
                 thumb = {
                     Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .background(Color.White, CircleShape)
-                    )
-                },
-                track = { sliderState ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .background(Color.White.copy(alpha = 0.30f))
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(24.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(sliderState.value.coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .background(Color.White)
+                                .size(thumbSize)
+                                .background(Color.White, CircleShape)
                         )
                     }
                 },
-                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(16.dp)
+                track = { sliderState ->
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(24.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(trackHeight)
+                                .background(Color.White.copy(alpha = 0.30f), CircleShape)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(sliderState.value.coerceIn(0f, 1f))
+                                .height(trackHeight)
+                                .background(Color.White, CircleShape)
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp).height(24.dp)
             )
             Text(
                 text = formatPlayerTime(durationMs),
@@ -723,10 +825,19 @@ private fun VideoTracksActions(
     onToggleLoop: () -> Unit,
     onCycleFitMode: () -> Unit,
     onOpenAudioTracks: () -> Unit,
+    onLockToggle: () -> Unit,
     onInteract: () -> Unit
 ) {
     var captionsEnabled by remember(player) {
         mutableStateOf(!player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+    }
+
+    IconButton(onClick = onLockToggle) {
+        Icon(
+            imageVector = Icons.Default.Lock,
+            contentDescription = "Lock Player",
+            tint = Color.White
+        )
     }
 
     IconButton(onClick = onToggleLoop) {
