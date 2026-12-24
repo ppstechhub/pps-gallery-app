@@ -647,7 +647,7 @@ private fun VideoSlimProgressBar(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(2.dp)
+                            .height(5.dp)
                             .background(Color.White.copy(alpha = 0.30f))
                     ) {
                         Box(
