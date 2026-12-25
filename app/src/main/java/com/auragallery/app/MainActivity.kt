@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import com.auragallery.app.data.model.MediaFilter
 import com.auragallery.app.data.model.MediaItem
+import com.auragallery.app.data.trash.TrashManager
 import com.auragallery.app.ui.components.PermissionsGate
 import com.auragallery.app.ui.screens.*
 import com.auragallery.app.ui.state.GalleryViewModel
@@ -34,32 +35,83 @@ class MainActivity : ComponentActivity() {
             val allItems by vm.filteredMedia.collectAsState()
             val selectedIds by vm.selectedIds.collectAsState()
             val selectedBucketId by vm.selectedBucketId.collectAsState()
+            val activeSmartAlbum by vm.activeSmartAlbum.collectAsState()
 
             var tab by remember { mutableIntStateOf(0) }
             var viewingIndex by remember { mutableStateOf<Int?>(null) }
             var showSettings by remember { mutableStateOf(false) }
+            var showRecentlyDeleted by remember { mutableStateOf(false) }
+            var trashedItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
             var copyMoveDialog by remember { mutableStateOf<Pair<List<MediaItem>, Boolean>?>(null) }
             var targetFolderName by remember { mutableStateOf("PpsCopies") }
 
-            val deleteLauncher = rememberLauncherForActivityResult(
+            fun refreshTrashed() {
+                trashedItems = TrashManager.queryTrashedMedia(contentResolver)
+            }
+
+            LaunchedEffect(Unit) {
+                refreshTrashed()
+            }
+
+            val trashLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.StartIntentSenderForResult()
             ) { result ->
                 if (result.resultCode == Activity.RESULT_OK) {
                     vm.clearSelection()
                     vm.refresh()
+                    refreshTrashed()
                 }
             }
 
-            fun requestDelete(targets: List<MediaItem>) {
-                val pending = vm.repository.createDeleteRequest(targets.map { it.uri })
-                if (pending != null) {
-                    deleteLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+            val deleteForeverLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartIntentSenderForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK) {
+                    vm.clearSelection()
+                    vm.refresh()
+                    refreshTrashed()
                 }
             }
 
-            // Step back through dialogs, selection, settings, album view, and tabs before exiting
+            fun requestTrashDelete(targets: List<MediaItem>) {
+                if (targets.isEmpty()) return
+                val launched = TrashManager.launchTrashRequest(
+                    activity = this@MainActivity,
+                    items = targets,
+                    trash = true,
+                    launcher = trashLauncher
+                )
+                if (!launched) {
+                    val pending = vm.repository.createDeleteRequest(targets.map { it.uri })
+                    if (pending != null) {
+                        deleteForeverLauncher.launch(
+                            IntentSenderRequest.Builder(pending.intentSender).build()
+                        )
+                    }
+                }
+            }
+
+            fun requestDeleteForever(targets: List<MediaItem>) {
+                if (targets.isEmpty()) return
+                val launched = TrashManager.deletePermanentlyIntentSender(
+                    activity = this@MainActivity,
+                    items = targets,
+                    launcher = deleteForeverLauncher
+                )
+                if (!launched) {
+                    val pending = vm.repository.createDeleteRequest(targets.map { it.uri })
+                    if (pending != null) {
+                        deleteForeverLauncher.launch(
+                            IntentSenderRequest.Builder(pending.intentSender).build()
+                        )
+                    }
+                }
+            }
+
+            // Step back through dialogs, trash view, selection, settings, album view, and tabs before exiting
             BackHandler(
                 enabled = copyMoveDialog != null ||
+                        showRecentlyDeleted ||
                         selectedIds.isNotEmpty() ||
                         showSettings ||
                         selectedBucketId != null ||
@@ -67,6 +119,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 when {
                     copyMoveDialog != null -> copyMoveDialog = null
+                    showRecentlyDeleted -> showRecentlyDeleted = false
                     selectedIds.isNotEmpty() -> vm.clearSelection()
                     showSettings -> showSettings = false
                     selectedBucketId != null -> {
@@ -78,15 +131,39 @@ class MainActivity : ComponentActivity() {
             }
 
             AuraGalleryTheme(mode = themeMode) {
-                PermissionsGate(onGranted = { vm.refresh() }) {
+                PermissionsGate(
+                    onGranted = {
+                        vm.refresh()
+                        refreshTrashed()
+                    }
+                ) {
                     when {
                         showSettings -> SettingsScreen(vm, onBack = { showSettings = false })
+                        showRecentlyDeleted -> RecentlyDeletedScreen(
+                            items = trashedItems,
+                            onBack = { showRecentlyDeleted = false },
+                            onRestore = { list ->
+                                val launched = TrashManager.launchTrashRequest(
+                                    activity = this@MainActivity,
+                                    items = list,
+                                    trash = false,
+                                    launcher = trashLauncher
+                                )
+                                if (!launched) {
+                                    refreshTrashed()
+                                }
+                            },
+                            onDeleteForever = { list -> requestDeleteForever(list) }
+                        )
                         viewingIndex != null -> MediaViewerScreen(
                             vm = vm,
                             items = allItems,
                             initialIndex = viewingIndex!!,
                             onBack = { viewingIndex = null },
-                            onDelete = { requestDelete(listOf(it)); viewingIndex = null }
+                            onDelete = {
+                                requestTrashDelete(listOf(it))
+                                viewingIndex = null
+                            }
                         )
                         else -> Scaffold(
                             bottomBar = {
@@ -116,11 +193,14 @@ class MainActivity : ComponentActivity() {
                                 when (tab) {
                                     0 -> PhotosScreen(
                                         vm = vm,
-                                        onOpenMedia = { item -> viewingIndex = allItems.indexOfFirst { it.id == item.id }.takeIf { it >= 0 } },
+                                        onOpenMedia = { item ->
+                                            viewingIndex = allItems.indexOfFirst { it.id == item.id }
+                                                .takeIf { it >= 0 }
+                                        },
                                         onOpenSettings = { showSettings = true },
-                                        onDeleteItems = { requestDelete(it) },
+                                        onDeleteItems = { requestTrashDelete(it) },
                                         onCopyOrMove = { items, isMove -> copyMoveDialog = items to isMove },
-                                        onExitAlbum = if (selectedBucketId != null || vm.activeSmartAlbum.value != null) {
+                                        onExitAlbum = if (selectedBucketId != null || activeSmartAlbum != null) {
                                             {
                                                 vm.selectAlbum(null)
                                                 vm.selectSmartAlbum(null)
@@ -128,25 +208,35 @@ class MainActivity : ComponentActivity() {
                                             }
                                         } else null
                                     )
-                                    // Inside MainActivity.kt when-branch for tab == 1 and tab == 2:
                                     1 -> AlbumsScreen(
                                         vm = vm,
+                                        trashedCount = trashedItems.size,
                                         onOpenAlbum = { bucketId ->
                                             vm.setFilter(MediaFilter.ALL)
                                             vm.selectAlbum(bucketId)
                                             tab = 0
                                         },
-                                        onOpenSmartAlbum = { smartType ->
-                                            vm.setFilter(MediaFilter.ALL)
-                                            vm.selectSmartAlbum(smartType)
+                                        onOpenFavorites = {
+                                            vm.setFilter(MediaFilter.FAVORITES)
+                                            tab = 0
+                                        },
+                                        onOpenVideos = {
+                                            vm.setFilter(MediaFilter.VIDEOS)
+                                            tab = 0
+                                        },
+                                        onOpenRecentlyDeleted = {
+                                            refreshTrashed()
+                                            showRecentlyDeleted = true
+                                        }
+                                    )
+                                    2 -> ExploreScreen(
+                                        vm = vm,
+                                        onSelectFilter = { f ->
+                                            vm.selectAlbum(null)
+                                            vm.setFilter(f)
                                             tab = 0
                                         }
                                     )
-                                    2 -> ExploreScreen(vm = vm, onSelectFilter = { f ->
-                                        vm.selectAlbum(null)
-                                        vm.setFilter(f)
-                                        tab = 0
-                                    })
                                 }
                             }
                         }
@@ -155,7 +245,9 @@ class MainActivity : ComponentActivity() {
                     copyMoveDialog?.let { (items, isMove) ->
                         AlertDialog(
                             onDismissRequest = { copyMoveDialog = null },
-                            title = { Text(if (isMove) "Move ${items.size} item(s)" else "Copy ${items.size} item(s)") },
+                            title = {
+                                Text(if (isMove) "Move ${items.size} item(s)" else "Copy ${items.size} item(s)")
+                            },
                             text = {
                                 OutlinedTextField(
                                     value = targetFolderName,
@@ -171,7 +263,7 @@ class MainActivity : ComponentActivity() {
                                         val res = vm.repository.copyMediaToFolder(items, targetFolderName)
                                         if (res.isSuccess) {
                                             vm.refresh()
-                                            if (isMove) requestDelete(items) else vm.clearSelection()
+                                            if (isMove) requestDeleteForever(items) else vm.clearSelection()
                                         }
                                     }
                                 }) { Text(if (isMove) "Move" else "Copy") }
